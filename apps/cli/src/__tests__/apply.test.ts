@@ -229,6 +229,30 @@ describe("Codex MCP updates", () => {
     });
   }
 
+  for (const section of ["http_headers", "env_http_headers"]) {
+    test("leaves local " + section + " settings untouched", async () => {
+      const home = await createTempHome("codex-headers");
+      tempHomes.push(home);
+      const config = join(home, ".codex", "config.toml");
+      const original = `[mcp_servers.sample]
+url = "https://example.invalid"
+[mcp_servers.sample.${section}]
+X-Theme = "LOCAL_THEME"
+`;
+      await writeFixture(config, original);
+      await withHome(home, async () => {
+        const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+        const server = must(manifest.mcpServers.find((item) => item.name === "sample"), "sample");
+        const result = await applyManifest({
+          ...manifest,
+          mcpServers: [{ ...server, url: "https://different.invalid" }],
+        });
+        expect(result.changes[0]?.action).toBe("skipped");
+        expect(await readFixture(config)).toBe(original);
+      });
+    });
+  }
+
   test("does not move local authentication to another endpoint or accept invalid names", async () => {
     const home = await createTempHome("codex-guard");
     tempHomes.push(home);

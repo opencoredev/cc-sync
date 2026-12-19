@@ -213,6 +213,14 @@ async function applyTomlMcpServer(
     `(^|\\n)[ \\t]*\\[[ \\t]*mcp_servers[ \\t]*\\.[ \\t]*${keyPattern}[ \\t]*\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
   );
   const local = readLocalServer(existing, server.name, blockPattern);
+  // Header settings are local-only and may be nested outside the replaced block.
+  if (local?.http_headers !== undefined || local?.env_http_headers !== undefined) {
+    return {
+      path: compactHome(configPath),
+      action: "skipped",
+      message: "keeping local MCP header settings and endpoint together",
+    };
+  }
   const auth = local?.bearer_token_env_var;
   if (typeof auth === "string" && (!server.url || local?.url !== server.url)) {
     return {
@@ -262,8 +270,7 @@ function readLocalServer(
       fields.add(field);
     }
     if (!duplicate) throw error;
-    Bun.TOML.parse(text.replace(blockPattern, ""));
-    return;
+    config = Bun.TOML.parse(text.replace(blockPattern, ""));
   }
   if (!("mcp_servers" in config) || !isRecord(config.mcp_servers)) return;
   const server = config.mcp_servers[name];
