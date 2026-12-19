@@ -203,13 +203,14 @@ async function applyTomlMcpServer(
   const existing = (await readText(configPath)) ?? "";
   const block = buildTomlBlock(server);
   const escapedName = escapeRegExp(server.name);
+  // Without multiline mode, $ means the end of the file, not the end of the header.
   const blockPattern = new RegExp(
-    `\\n?\\[mcp_servers\\.${escapedName}\\][\\s\\S]*?(?=\\n\\[mcp_servers\\.|\\n\\[[^\\]]+\\]|$)`,
-    "m",
+    `(^|\\n)[ \\t]*\\[mcp_servers\\.${escapedName}\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
   );
   const next = blockPattern.test(existing)
-    ? existing.replace(blockPattern, `\n${block}\n`)
+    ? existing.replace(blockPattern, () => `\n${block}\n`)
     : `${existing.trimEnd()}\n\n${block}\n`;
+  Bun.TOML.parse(next);
   await writeText(configPath, next.trimStart());
   return {
     path: compactHome(configPath),
