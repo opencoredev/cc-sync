@@ -317,7 +317,7 @@ function extractMcpServersFromToml(
   for (const block of blocks) {
     const header = block.match(/^\[mcp_servers\.([^\]]+)\]/m);
     if (!header?.[1]) continue;
-    const name = header[1].replace(/^"|"$/g, "");
+    const name = header[1].replace(/^(["'])(.*)\1$/, "$2");
     const command = block.match(/^\s*command\s*=\s*"([^"]+)"/m)?.[1];
     const url = block.match(/^\s*url\s*=\s*"([^"]+)"/m)?.[1];
     const args = parseTomlStringArray(block.match(/^\s*args\s*=\s*\[([^\]]*)\]/m)?.[1]);

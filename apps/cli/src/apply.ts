@@ -199,17 +199,41 @@ async function applyTomlMcpServer(
   configPath: string,
   server: McpServerSnapshot,
 ): Promise<ApplyChange> {
+  if (!/^[\w. -]+$/.test(server.name) || !server.name.trim()) {
+    return { path: compactHome(configPath), action: "skipped", message: "invalid MCP server name" };
+  }
   const existed = await pathExists(configPath);
   const existing = (await readText(configPath)) ?? "";
-  const block = buildTomlBlock(server);
-  const escapedName = escapeRegExp(server.name);
+  const bare = /^[\w-]+$/.test(server.name);
+  const key = bare ? server.name : JSON.stringify(server.name);
+  const name = escapeRegExp(server.name);
+  const keyPattern = bare ? `(?:${name}|"${name}"|'${name}')` : `(?:"${name}"|'${name}')`;
+  // Without multiline mode, $ means the end of the file, not the end of the header.
   const blockPattern = new RegExp(
-    `\\n?\\[mcp_servers\\.${escapedName}\\][\\s\\S]*?(?=\\n\\[mcp_servers\\.|\\n\\[[^\\]]+\\]|$)`,
-    "m",
+    `(^|\\n)[ \\t]*\\[[ \\t]*mcp_servers[ \\t]*\\.[ \\t]*${keyPattern}[ \\t]*\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
   );
+  const local = readLocalServer(existing, server.name, blockPattern);
+  // Header settings are local-only and may be nested outside the replaced block.
+  if (local?.http_headers !== undefined || local?.env_http_headers !== undefined) {
+    return {
+      path: compactHome(configPath),
+      action: "skipped",
+      message: "keeping local MCP header settings and endpoint together",
+    };
+  }
+  const auth = local?.bearer_token_env_var;
+  if (typeof auth === "string" && (!server.url || local?.url !== server.url)) {
+    return {
+      path: compactHome(configPath),
+      action: "skipped",
+      message: "refusing to move local MCP authentication to a different endpoint",
+    };
+  }
+  const block = buildTomlBlock(server, key, typeof auth === "string" ? auth : undefined);
   const next = blockPattern.test(existing)
-    ? existing.replace(blockPattern, `\n${block}\n`)
+    ? existing.replace(blockPattern, () => `\n${block}\n`)
     : `${existing.trimEnd()}\n\n${block}\n`;
+  Bun.TOML.parse(next);
   await writeText(configPath, next.trimStart());
   return {
     path: compactHome(configPath),
@@ -218,12 +242,48 @@ async function applyTomlMcpServer(
   };
 }
 
-function buildTomlBlock(server: McpServerSnapshot): string {
-  const lines = [`[mcp_servers.${server.name}]`];
-  if (server.command) lines.push(`command = "${escapeToml(server.command)}"`);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readLocalServer(
+  text: string,
+  name: string,
+  blockPattern: RegExp,
+): Record<string, unknown> | undefined {
+  let config: ReturnType<typeof Bun.TOML.parse>;
+  try {
+    config = Bun.TOML.parse(text);
+  } catch (error) {
+    // Older pulls appended the previous generated fields after the new ones.
+    // Only repair simple generated tables. Never guess at user settings or local auth.
+    const block = text.match(blockPattern)?.[0].trim();
+    if (!block) throw error;
+    const fields = new Set<string>();
+    let duplicate = false;
+    for (const line of block.split("\n").slice(1)) {
+      if (!line.trim()) continue;
+      const field = /^\s*(command|args|url|disabled)\s*=/.exec(line)?.[1];
+      if (!field) throw error;
+      Bun.TOML.parse(line);
+      if (fields.has(field)) duplicate = true;
+      fields.add(field);
+    }
+    if (!duplicate) throw error;
+    config = Bun.TOML.parse(text.replace(blockPattern, ""));
+  }
+  if (!("mcp_servers" in config) || !isRecord(config.mcp_servers)) return;
+  const server = config.mcp_servers[name];
+  return isRecord(server) ? server : undefined;
+}
+
+function buildTomlBlock(server: McpServerSnapshot, key: string, auth?: string): string {
+  const lines = [`[mcp_servers.${key}]`];
+  if (server.command) lines.push(`command = ${JSON.stringify(server.command)}`);
   if (server.args?.length)
-    lines.push(`args = [${server.args.map((arg) => `"${escapeToml(arg)}"`).join(", ")}]`);
-  if (server.url) lines.push(`url = "${escapeToml(server.url)}"`);
+    lines.push(`args = [${server.args.map((arg) => JSON.stringify(arg)).join(", ")}]`);
+  if (server.url) lines.push(`url = ${JSON.stringify(server.url)}`);
+  if (auth) lines.push(`bearer_token_env_var = ${JSON.stringify(auth)}`);
   if (!server.enabled) lines.push("disabled = true");
   return lines.join("\n");
 }
@@ -251,8 +311,4 @@ function getOrCreateObject(root: Record<string, unknown>, key: string): Record<s
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function escapeToml(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }

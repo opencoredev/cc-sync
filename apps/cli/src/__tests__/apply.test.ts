@@ -13,6 +13,7 @@ import {
   removeTempHome,
   seedAgentFixtures,
   withHome,
+  writeFixture,
 } from "./test-utils";
 
 const tempHomes: string[] = [];
@@ -22,6 +23,51 @@ afterEach(async () => {
 });
 
 describe("manifest apply", () => {
+  test("replaces a Codex server without leaving old keys or changing adjacent tables", async () => {
+    const home = await createTempHome("codex-update");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    await writeFixture(
+      config,
+      '[project]\nname = "demo"\n[mcp_servers.sample]\ncommand = "alpha"\nargs = ["old"]\n  [other]\nvalue = 1\n',
+    );
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      const server = must(manifest.mcpServers.find((item) => item.name === "sample"), "sample");
+      await applyManifest({
+        ...manifest,
+        mcpServers: [{ ...server, command: "beta", args: [] }],
+      });
+    });
+    expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+      project: { name: "demo" },
+      mcp_servers: { sample: { command: "beta" } },
+      other: { value: 1 },
+    });
+  });
+
+  test("repairs duplicate generated keys only inside the server being replaced", async () => {
+    const home = await createTempHome("codex-repair");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    const original = '[mcp_servers.sample]\ncommand = "alpha"\n';
+    const broken = original + 'command = "beta"\n[other]\nvalue = 1\n';
+    await writeFixture(config, original);
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      await writeFixture(config, broken);
+      await applyManifest(manifest);
+      expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+        mcp_servers: { sample: { command: "alpha" } },
+        other: { value: 1 },
+      });
+      const unrelated = broken + "value = 2\n";
+      await writeFixture(config, unrelated);
+      await expect(applyManifest(manifest)).rejects.toThrow();
+      expect(await readFixture(config)).toBe(unrelated);
+    });
+  });
+
   test("applies custom skills and MCP configs into a second fake home", async () => {
     const sourceHome = await createTempHome("apply-source");
     const targetHome = await createTempHome("apply-target");
@@ -153,5 +199,78 @@ describe("manifest apply", () => {
       message: "MCP config path is not a known user-level config for this agent",
     });
     expect(await pathExists(join(targetHome, ".zshrc.toml"))).toBe(false);
+  });
+});
+
+describe("Codex MCP updates", () => {
+  for (const key of ["sample", '"sample"', "'sample'", '"sample.dev"']) {
+    test('keeps local authentication when updating ' + key, async () => {
+      const home = await createTempHome("codex-auth");
+      tempHomes.push(home);
+      const config = join(home, ".codex", "config.toml");
+      const url = "https://example.invalid/mcp";
+      await writeFixture(config, "[mcp_servers." + key + "]\n" +
+        'url = "' + url + '"\nbearer_token_env_var = "LOCAL_AUTH"\n[other]\nvalue = 1\n');
+      await withHome(home, async () => {
+        const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+        const server = must(manifest.mcpServers[0], "server");
+        await applyManifest({
+          ...manifest,
+          mcpServers: [{ ...server, enabled: false }, { ...server, name: "later" }],
+        });
+        expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+          mcp_servers: {
+            [server.name]: { url, disabled: true, bearer_token_env_var: "LOCAL_AUTH" },
+            later: { url },
+          },
+          other: { value: 1 },
+        });
+      });
+    });
+  }
+
+  for (const section of ["http_headers", "env_http_headers"]) {
+    test("leaves local " + section + " settings untouched", async () => {
+      const home = await createTempHome("codex-headers");
+      tempHomes.push(home);
+      const config = join(home, ".codex", "config.toml");
+      const original = `[mcp_servers.sample]
+url = "https://example.invalid"
+[mcp_servers.sample.${section}]
+X-Theme = "LOCAL_THEME"
+`;
+      await writeFixture(config, original);
+      await withHome(home, async () => {
+        const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+        const server = must(manifest.mcpServers.find((item) => item.name === "sample"), "sample");
+        const result = await applyManifest({
+          ...manifest,
+          mcpServers: [{ ...server, url: "https://different.invalid" }],
+        });
+        expect(result.changes[0]?.action).toBe("skipped");
+        expect(await readFixture(config)).toBe(original);
+      });
+    });
+  }
+
+  test("does not move local authentication to another endpoint or accept invalid names", async () => {
+    const home = await createTempHome("codex-guard");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    const original = '[mcp_servers.sample]\nurl = "https://example.invalid"\nbearer_token_env_var = "LOCAL_AUTH"\n';
+    await writeFixture(config, original);
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      const server = must(manifest.mcpServers[0], "server");
+      const result = await applyManifest({
+        ...manifest,
+        mcpServers: [
+          { ...server, url: "https://different.invalid" },
+          { ...server, name: "invalid]\n[other" },
+        ],
+      });
+      expect(result.changes.map((change) => change.action)).toEqual(["skipped", "skipped"]);
+      expect(await readFixture(config)).toBe(original);
+    });
   });
 });
