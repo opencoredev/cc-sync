@@ -204,7 +204,15 @@ async function applyTomlMcpServer(
   }
   const existed = await pathExists(configPath);
   const existing = (await readText(configPath)) ?? "";
-  const local = readLocalServer(existing, server.name);
+  const bare = /^[\w-]+$/.test(server.name);
+  const key = bare ? server.name : JSON.stringify(server.name);
+  const name = escapeRegExp(server.name);
+  const keyPattern = bare ? `(?:${name}|"${name}"|'${name}')` : `(?:"${name}"|'${name}')`;
+  // Without multiline mode, $ means the end of the file, not the end of the header.
+  const blockPattern = new RegExp(
+    `(^|\\n)[ \\t]*\\[[ \\t]*mcp_servers[ \\t]*\\.[ \\t]*${keyPattern}[ \\t]*\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
+  );
+  const local = readLocalServer(existing, server.name, blockPattern);
   const auth = local?.bearer_token_env_var;
   if (typeof auth === "string" && (!server.url || local?.url !== server.url)) {
     return {
@@ -213,15 +221,7 @@ async function applyTomlMcpServer(
       message: "refusing to move local MCP authentication to a different endpoint",
     };
   }
-  const bare = /^[\w-]+$/.test(server.name);
-  const key = bare ? server.name : JSON.stringify(server.name);
   const block = buildTomlBlock(server, key, typeof auth === "string" ? auth : undefined);
-  const name = escapeRegExp(server.name);
-  const keyPattern = bare ? `(?:${name}|"${name}"|'${name}')` : `(?:"${name}"|'${name}')`;
-  // Without multiline mode, $ means the end of the file, not the end of the header.
-  const blockPattern = new RegExp(
-    `(^|\\n)[ \\t]*\\[[ \\t]*mcp_servers[ \\t]*\\.[ \\t]*${keyPattern}[ \\t]*\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
-  );
   const next = blockPattern.test(existing)
     ? existing.replace(blockPattern, () => `\n${block}\n`)
     : `${existing.trimEnd()}\n\n${block}\n`;
@@ -238,8 +238,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readLocalServer(text: string, name: string): Record<string, unknown> | undefined {
-  const config = Bun.TOML.parse(text);
+function readLocalServer(
+  text: string,
+  name: string,
+  blockPattern: RegExp,
+): Record<string, unknown> | undefined {
+  let config: ReturnType<typeof Bun.TOML.parse>;
+  try {
+    config = Bun.TOML.parse(text);
+  } catch (error) {
+    // Older pulls appended the previous generated fields after the new ones.
+    // Only repair simple generated tables. Never guess at user settings or local auth.
+    const block = text.match(blockPattern)?.[0].trim();
+    if (!block) throw error;
+    const fields = new Set<string>();
+    let duplicate = false;
+    for (const line of block.split("\n").slice(1)) {
+      if (!line.trim()) continue;
+      const field = /^\s*(command|args|url|disabled)\s*=/.exec(line)?.[1];
+      if (!field) throw error;
+      Bun.TOML.parse(line);
+      if (fields.has(field)) duplicate = true;
+      fields.add(field);
+    }
+    if (!duplicate) throw error;
+    Bun.TOML.parse(text.replace(blockPattern, ""));
+    return;
+  }
   if (!("mcp_servers" in config) || !isRecord(config.mcp_servers)) return;
   const server = config.mcp_servers[name];
   return isRecord(server) ? server : undefined;

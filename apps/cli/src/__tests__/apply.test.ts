@@ -46,6 +46,28 @@ describe("manifest apply", () => {
     });
   });
 
+  test("repairs duplicate generated keys only inside the server being replaced", async () => {
+    const home = await createTempHome("codex-repair");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    const original = '[mcp_servers.sample]\ncommand = "alpha"\n';
+    const broken = original + 'command = "beta"\n[other]\nvalue = 1\n';
+    await writeFixture(config, original);
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      await writeFixture(config, broken);
+      await applyManifest(manifest);
+      expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+        mcp_servers: { sample: { command: "alpha" } },
+        other: { value: 1 },
+      });
+      const unrelated = broken + "value = 2\n";
+      await writeFixture(config, unrelated);
+      await expect(applyManifest(manifest)).rejects.toThrow();
+      expect(await readFixture(config)).toBe(unrelated);
+    });
+  });
+
   test("applies custom skills and MCP configs into a second fake home", async () => {
     const sourceHome = await createTempHome("apply-source");
     const targetHome = await createTempHome("apply-target");
