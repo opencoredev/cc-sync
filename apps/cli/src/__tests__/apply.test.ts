@@ -13,6 +13,7 @@ import {
   removeTempHome,
   seedAgentFixtures,
   withHome,
+  writeFixture,
 } from "./test-utils";
 
 const tempHomes: string[] = [];
@@ -22,6 +23,29 @@ afterEach(async () => {
 });
 
 describe("manifest apply", () => {
+  test("replaces a Codex server without leaving old keys or changing adjacent tables", async () => {
+    const home = await createTempHome("codex-update");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    await writeFixture(
+      config,
+      '[project]\nname = "demo"\n[mcp_servers.sample]\ncommand = "alpha"\nargs = ["old"]\n  [other]\nvalue = 1\n',
+    );
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      const server = must(manifest.mcpServers.find((item) => item.name === "sample"), "sample");
+      await applyManifest({
+        ...manifest,
+        mcpServers: [{ ...server, command: "beta", args: [] }],
+      });
+    });
+    expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+      project: { name: "demo" },
+      mcp_servers: { sample: { command: "beta" } },
+      other: { value: 1 },
+    });
+  });
+
   test("applies custom skills and MCP configs into a second fake home", async () => {
     const sourceHome = await createTempHome("apply-source");
     const targetHome = await createTempHome("apply-target");
