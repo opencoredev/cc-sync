@@ -181,7 +181,7 @@ describe("manifest apply", () => {
 });
 
 describe("Codex MCP updates", () => {
-  for (const key of ["sample", '"sample"', '"sample.dev"']) {
+  for (const key of ["sample", '"sample"', "'sample'", '"sample.dev"']) {
     test('keeps local authentication when updating ' + key, async () => {
       const home = await createTempHome("codex-auth");
       tempHomes.push(home);

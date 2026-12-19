@@ -199,13 +199,28 @@ async function applyTomlMcpServer(
   configPath: string,
   server: McpServerSnapshot,
 ): Promise<ApplyChange> {
+  if (!/^[\w. -]+$/.test(server.name) || !server.name.trim()) {
+    return { path: compactHome(configPath), action: "skipped", message: "invalid MCP server name" };
+  }
   const existed = await pathExists(configPath);
   const existing = (await readText(configPath)) ?? "";
-  const block = buildTomlBlock(server);
-  const escapedName = escapeRegExp(server.name);
+  const local = readLocalServer(existing, server.name);
+  const auth = local?.bearer_token_env_var;
+  if (typeof auth === "string" && (!server.url || local?.url !== server.url)) {
+    return {
+      path: compactHome(configPath),
+      action: "skipped",
+      message: "refusing to move local MCP authentication to a different endpoint",
+    };
+  }
+  const bare = /^[\w-]+$/.test(server.name);
+  const key = bare ? server.name : JSON.stringify(server.name);
+  const block = buildTomlBlock(server, key, typeof auth === "string" ? auth : undefined);
+  const name = escapeRegExp(server.name);
+  const keyPattern = bare ? `(?:${name}|"${name}"|'${name}')` : `(?:"${name}"|'${name}')`;
   // Without multiline mode, $ means the end of the file, not the end of the header.
   const blockPattern = new RegExp(
-    `(^|\\n)[ \\t]*\\[mcp_servers\\.${escapedName}\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
+    `(^|\\n)[ \\t]*\\[[ \\t]*mcp_servers[ \\t]*\\.[ \\t]*${keyPattern}[ \\t]*\\][\\s\\S]*?(?=\\n[ \\t]*\\[[^\\r\\n]+\\][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)|$)`,
   );
   const next = blockPattern.test(existing)
     ? existing.replace(blockPattern, () => `\n${block}\n`)
@@ -219,12 +234,24 @@ async function applyTomlMcpServer(
   };
 }
 
-function buildTomlBlock(server: McpServerSnapshot): string {
-  const lines = [`[mcp_servers.${server.name}]`];
-  if (server.command) lines.push(`command = "${escapeToml(server.command)}"`);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readLocalServer(text: string, name: string): Record<string, unknown> | undefined {
+  const config = Bun.TOML.parse(text);
+  if (!("mcp_servers" in config) || !isRecord(config.mcp_servers)) return;
+  const server = config.mcp_servers[name];
+  return isRecord(server) ? server : undefined;
+}
+
+function buildTomlBlock(server: McpServerSnapshot, key: string, auth?: string): string {
+  const lines = [`[mcp_servers.${key}]`];
+  if (server.command) lines.push(`command = ${JSON.stringify(server.command)}`);
   if (server.args?.length)
-    lines.push(`args = [${server.args.map((arg) => `"${escapeToml(arg)}"`).join(", ")}]`);
-  if (server.url) lines.push(`url = "${escapeToml(server.url)}"`);
+    lines.push(`args = [${server.args.map((arg) => JSON.stringify(arg)).join(", ")}]`);
+  if (server.url) lines.push(`url = ${JSON.stringify(server.url)}`);
+  if (auth) lines.push(`bearer_token_env_var = ${JSON.stringify(auth)}`);
   if (!server.enabled) lines.push("disabled = true");
   return lines.join("\n");
 }
@@ -252,8 +279,4 @@ function getOrCreateObject(root: Record<string, unknown>, key: string): Record<s
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function escapeToml(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
