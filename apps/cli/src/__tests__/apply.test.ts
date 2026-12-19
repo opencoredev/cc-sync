@@ -179,3 +179,52 @@ describe("manifest apply", () => {
     expect(await pathExists(join(targetHome, ".zshrc.toml"))).toBe(false);
   });
 });
+
+describe("Codex MCP updates", () => {
+  for (const key of ["sample", '"sample"', '"sample.dev"']) {
+    test('keeps local authentication when updating ' + key, async () => {
+      const home = await createTempHome("codex-auth");
+      tempHomes.push(home);
+      const config = join(home, ".codex", "config.toml");
+      const url = "https://example.invalid/mcp";
+      await writeFixture(config, "[mcp_servers." + key + "]\n" +
+        'url = "' + url + '"\nbearer_token_env_var = "LOCAL_AUTH"\n[other]\nvalue = 1\n');
+      await withHome(home, async () => {
+        const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+        const server = must(manifest.mcpServers[0], "server");
+        await applyManifest({
+          ...manifest,
+          mcpServers: [{ ...server, enabled: false }, { ...server, name: "later" }],
+        });
+        expect(Bun.TOML.parse(await readFixture(config))).toEqual({
+          mcp_servers: {
+            [server.name]: { url, disabled: true, bearer_token_env_var: "LOCAL_AUTH" },
+            later: { url },
+          },
+          other: { value: 1 },
+        });
+      });
+    });
+  }
+
+  test("does not move local authentication to another endpoint or accept invalid names", async () => {
+    const home = await createTempHome("codex-guard");
+    tempHomes.push(home);
+    const config = join(home, ".codex", "config.toml");
+    const original = '[mcp_servers.sample]\nurl = "https://example.invalid"\nbearer_token_env_var = "LOCAL_AUTH"\n';
+    await writeFixture(config, original);
+    await withHome(home, async () => {
+      const manifest = await scanManifest({ deviceId: "local", machineName: "local" });
+      const server = must(manifest.mcpServers[0], "server");
+      const result = await applyManifest({
+        ...manifest,
+        mcpServers: [
+          { ...server, url: "https://different.invalid" },
+          { ...server, name: "invalid]\n[other" },
+        ],
+      });
+      expect(result.changes.map((change) => change.action)).toEqual(["skipped", "skipped"]);
+      expect(await readFixture(config)).toBe(original);
+    });
+  });
+});
